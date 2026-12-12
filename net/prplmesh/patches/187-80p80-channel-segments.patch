@@ -1,0 +1,17 @@
+--- a/common/beerocks/bcl/source/son/son_wireless_utils.cpp
++++ b/common/beerocks/bcl/source/son/son_wireless_utils.cpp
+@@ -2211,8 +2211,13 @@
+         } else {
+             channels_table = &(son::wireless_utils::channels_table_6g);
+         }
+-        const auto op_class_bw = son::wireless_utils::get_bandwidth_from_channel_and_op_class(
++        auto op_class_bw = son::wireless_utils::get_bandwidth_from_channel_and_op_class(
+             channel_number, operating_class);
++        // An 80+80 operating-class entry identifies one 80 MHz segment.
++        // The channel table stores each segment under BANDWIDTH_80.
++        if (op_class_bw == beerocks::BANDWIDTH_80_80) {
++            op_class_bw = beerocks::BANDWIDTH_80;
++        }
+         const bool op_class_uses_centers =
+             son::wireless_utils::is_operating_class_using_central_channel(operating_class);
+         // Iterate over the 5GHz/6GHz channel table.

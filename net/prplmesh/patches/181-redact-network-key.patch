@@ -1,0 +1,11 @@
+--- a/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
++++ b/agent/src/beerocks/slave/tasks/ap_autoconfiguration_task.cpp
+@@ -3585,7 +3585,7 @@ bool ApAutoConfigurationTask::send_ap_bss_configuration_message(
+         }
+ 
+         ss << "- SSID: " << info.payload_config.ssid << std::endl
+-           << "- Key: " << info.payload_config.network_key << std::endl
++           << "- Key: [redacted]" << std::endl
+            << "- Auth: " << std::hex << int(info.payload_config.auth_type) << std::endl
+            << "- Encr: " << std::hex << int(info.payload_config.encr_type) << std::endl
+            << "- Hidden_SSID: " << info.m2_config.hidden_ssid << std::endl;

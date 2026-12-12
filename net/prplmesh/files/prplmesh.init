@@ -17,7 +17,16 @@ register_process() {
 	local name="$1"; shift
 	procd_open_instance "$name"
 	procd_set_param command "$@"
-	procd_set_param env PRPLMESH_DIR="$PRPLMESH_DIR"
+	local peer=""
+	# Default to discovery only. Require explicit peer selection and the
+	# expected netifd bindings before making a remote policy available.
+	if [ "$(uci -q get prplmesh.config.backhaul_wire_iface)" = br-lan.10 ] &&
+	   [ "$(uci -q get network.lan.device)" = br-lan.10 ] &&
+	   [ "$(uci -q get network.iot.device)" = br-lan.30 ] &&
+	   [ "$(uci -q get prplmesh.config.use_explicit_bss_profiles)" = 0 ]; then
+		peer="$(uci -q get prplmesh.config.wired_agent_al | tr A-F a-f)"
+	fi
+	procd_set_param env PRPLMESH_DIR="$PRPLMESH_DIR" PT_MESH_AGENT="$peer"
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1

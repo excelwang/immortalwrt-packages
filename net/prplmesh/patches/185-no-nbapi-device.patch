@@ -1,0 +1,19 @@
+--- a/controller/src/beerocks/master/db/db.cpp
++++ b/controller/src/beerocks/master/db/db.cpp
+@@ -464,6 +464,8 @@
+ 
+     agent->is_gateway = true;
+ 
++    // The internal Agent exists even when the optional northbound model is disabled.
++    if (!NBAPI_ON) return agent;
+     auto data_model_path = dm_add_device_element(mac);
+     if (data_model_path.empty()) {
+         LOG(ERROR) << "Failed to add device element for the gateway, mac: " << mac;
+@@ -514,6 +516,7 @@
+ 
+     agent->parent_mac = parent_mac;
+ 
++    if (!NBAPI_ON) return agent;
+     auto data_model_path = dm_add_device_element(mac);
+     if (data_model_path.empty()) {
+         LOG(ERROR) << "Failed to add device element for the ire, mac: " << mac;

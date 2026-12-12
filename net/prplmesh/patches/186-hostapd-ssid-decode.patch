@@ -1,0 +1,119 @@
+--- a/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.cpp
++++ b/common/beerocks/bwl/nl80211/base_wlan_hal_nl80211.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "base_wlan_hal_nl80211.h"
++#include "hostapd_ssid_decode.h"
+ 
+ #include "wpa_ctrl_client.h"
+ #include <bcl/beerocks_string_utils.h>
+@@ -1203,7 +1204,7 @@
+     }
+ 
+     network_configuration.bssid                  = reply["bssid"];
+-    network_configuration.ssid                   = reply["ssid"];
++    network_configuration.ssid                   = decode_hostapd_ssid(reply["ssid"]);
+     network_configuration.wps_state              = reply["wps_state"];
+     network_configuration.multi_ap               = beerocks::string_utils::stoi(reply["multi_ap"]);
+     network_configuration.multi_ap_backhaul_ssid = reply["multi_ap_backhaul_ssid"];
+--- a/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
++++ b/common/beerocks/bwl/nl80211/ap_wlan_hal_nl80211.cpp
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "ap_wlan_hal_nl80211.h"
++#include "hostapd_ssid_decode.h"
+ #include <bcl/beerocks_os_utils.h>
+ #include <bcl/beerocks_utils.h>
+ #include <bcl/network/network_utils.h>
+@@ -892,37 +893,6 @@
+         LOG(ERROR) << "Autoconfiguration: no local hostapd configuration or profile";
+         return false;
+     }
+-    // hostapd GET_CONFIG renders UTF-8 bytes as \xHH sequences.
+-    auto decode_ssid = [](const std::string &encoded) {
+-        std::string result;
+-        for (size_t i = 0; i < encoded.size(); ++i) {
+-            if (encoded[i] != '\\') { result += encoded[i]; continue; }
+-            if (++i >= encoded.size()) return std::string();
+-            switch (encoded[i]) {
+-            case '\\': result += '\\'; break;
+-            case '"': result += '"'; break;
+-            case 'n': result += '\n'; break;
+-            case 'r': result += '\r'; break;
+-            case 't': result += '\t'; break;
+-            case 'e': result += char(27); break;
+-            case 'x': {
+-                if (i + 2 >= encoded.size()) return std::string();
+-                auto hex = [](char c) -> int {
+-                    if (c >= '0' && c <= '9') return c - '0';
+-                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+-                    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+-                    return -1;
+-                };
+-                int hi = hex(encoded[++i]), lo = hex(encoded[++i]);
+-                if (hi < 0 || lo < 0) return std::string();
+-                result += char((hi << 4) | lo);
+-                break;
+-            }
+-            default: return std::string();
+-            }
+-        }
+-        return result;
+-    };
+     for (const auto &bss : bss_info_conf_list) {
+         const auto vap_id = conf.get_vap_by_bssid(tlvf::mac_to_string(bss.bssid));
+         if (vap_id.empty() || bss.teardown || !bss.fronthaul || bss.backhaul) {
+@@ -945,12 +915,12 @@
+         const auto encr = son::wireless_utils::wsc_to_bwl_encryption(bss.encryption_type);
+         const auto expected = auth == "WPA2-PSK " ? "WPA-PSK" : auth == "SAE " ? "SAE" : "";
+         if (!wpa_ctrl_send_msg("GET_CONFIG", active, vap->second.bss) ||
+-            decode_ssid(active["ssid"]) != bss.ssid || active["multi_ap"] != "2" || std::string(expected).empty() || encr != "AES" ||
++            decode_hostapd_ssid(active["ssid"]) != bss.ssid || active["multi_ap"] != "2" || std::string(expected).empty() || encr != "AES" ||
+             conf.get_vap_value(vap_id, "wpa") != "2" ||
+             conf.get_vap_value(vap_id, "wpa_key_mgmt") != expected ||
+             conf.get_vap_value(vap_id, "wpa_pairwise") != "CCMP" ||
+             conf.get_vap_value(vap_id, "wpa_passphrase") != bss.network_key) {
+-            LOG(ERROR) << "Autoconfiguration: BSS mismatch: ssid=" << (decode_ssid(active["ssid"]) == bss.ssid)
++            LOG(ERROR) << "Autoconfiguration: BSS mismatch: ssid=" << (decode_hostapd_ssid(active["ssid"]) == bss.ssid)
+                        << " multi_ap=" << active["multi_ap"] << " auth=" << auth
+                        << " encryption=" << encr
+                        << " key_mgmt=" << conf.get_vap_value(vap_id, "wpa_key_mgmt")
+--- /dev/null
++++ b/common/beerocks/bwl/nl80211/hostapd_ssid_decode.h
+@@ -0,0 +1,34 @@
++#pragma once
++#include <string>
++namespace bwl { namespace nl80211 {
++inline std::string decode_hostapd_ssid(const std::string &encoded) {
++        std::string result;
++        for (size_t i = 0; i < encoded.size(); ++i) {
++            if (encoded[i] != '\\') { result += encoded[i]; continue; }
++            if (++i >= encoded.size()) return std::string();
++            switch (encoded[i]) {
++            case '\\': result += '\\'; break;
++            case '"': result += '"'; break;
++            case 'n': result += '\n'; break;
++            case 'r': result += '\r'; break;
++            case 't': result += '\t'; break;
++            case 'e': result += char(27); break;
++            case 'x': {
++                if (i + 2 >= encoded.size()) return std::string();
++                auto hex = [](char c) -> int {
++                    if (c >= '0' && c <= '9') return c - '0';
++                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++                    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++                    return -1;
++                };
++                int hi = hex(encoded[++i]), lo = hex(encoded[++i]);
++                if (hi < 0 || lo < 0) return std::string();
++                result += char((hi << 4) | lo);
++                break;
++            }
++            default: return std::string();
++            }
++        }
++        return result;
++    }
++}}

@@ -1,0 +1,21 @@
+--- a/controller/src/beerocks/master/tasks/ieee1905_task.cpp
++++ b/controller/src/beerocks/master/tasks/ieee1905_task.cpp
+@@ -481,6 +481,10 @@
+         return false;
+     }
+ 
++#ifndef ENABLE_NBAPI
++    // The internal AL already exists; this build has no northbound data model.
++    return true;
++#else
+     auto &db_al = db_al_it->second;
+     if (db_al.dm_path) {
+         return update_al_in_dm(al_mac);
+@@ -541,6 +545,7 @@
+     }
+ 
+     return ok;
++#endif
+ }
+ 
+ bool ieee1905_task::update_al_in_dm(const sMacAddr &al_mac)

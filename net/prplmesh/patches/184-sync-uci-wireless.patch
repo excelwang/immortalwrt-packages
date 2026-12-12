@@ -1,0 +1,23 @@
+--- a/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
++++ b/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
+@@ -295,8 +295,8 @@
+         // the disabled option might not exist, in which case we treat
+         // it as if it was 0 (i.e. we don't skip the section).
+ 
+-        if (hidden == "1" || disabled == "1") {
+-            LOG(INFO) << "Skipping section for hidden or disabled BSS: " << section_name;
++        if (disabled == "1") {
++            LOG(INFO) << "Skipping section for disabled BSS: " << section_name;
+             continue;
+         }
+ 
+@@ -316,6 +316,9 @@
+             continue;
+         }
+ 
++        configuration.hidden_ssid = hidden == "1" ? WSC::eWscVendorExtHiddenSsid::ENABLED
++                                                   : WSC::eWscVendorExtHiddenSsid::DISABLED;
++
+         if (configuration.authentication_type == WSC::eWscAuth::WSC_AUTH_INVALID ||
+             configuration.encryption_type == WSC::eWscEncr::WSC_ENCR_INVALID) {
+             LOG(INFO) << "Skipping configuration for section with invalid authentication or "

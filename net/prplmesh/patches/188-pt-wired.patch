@@ -1,0 +1,588 @@
+--- a/agent/src/beerocks/slave/tasks/topology_task.cpp
++++ b/agent/src/beerocks/slave/tasks/topology_task.cpp
+@@ -6,6 +6,7 @@
+  * See LICENSE file for more details.
+  */
+ 
++#include <bcl/network/pt_wired.h>
+ #include "topology_task.h"
+ #include "../agent_db.h"
+ #include "../backhaul_manager/backhaul_manager.h"
+@@ -468,12 +469,14 @@
+     auto db = AgentDB::get();
+ 
+     // Make list of ifaces Macs to send on the message.
+-    auto ifaces = network_utils::linux_get_iface_list_from_bridge(db->bridge.iface_name);
++    const bool wired = db->bridge.iface_name == "br-lan.10";
++    auto ifaces = wired ? pt_wired::ports(true) :
++        network_utils::linux_get_iface_list_from_bridge(db->bridge.iface_name);
+     for (const auto &iface_name : ifaces) {
+         if (!network_utils::linux_iface_is_up_and_running(iface_name)) {
+             continue;
+         }
+-        if (network_utils::linux_get_iface_state_from_bridge(db->bridge.iface_name, iface_name) !=
++        if (!wired && network_utils::linux_get_iface_state_from_bridge(db->bridge.iface_name, iface_name) !=
+             BR_STATE_FORWARDING) {
+             continue;
+         }
+--- a/common/beerocks/bcl/include/bcl/network/pt_wired.h
++++ b/common/beerocks/bcl/include/bcl/network/pt_wired.h
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++#include <cstdint>
++#include <sys/time.h>
++#include <net/if.h>
++#include <netinet/in.h>
++#include <netinet/if_ether.h>
++#include <linux/if_bridge.h>
++#include <linux/rtnetlink.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#include <fstream>
++#include <string>
++#include <vector>
++namespace pt_wired {
++// This board carries 1905 untagged on four wired trunk ports. Never
++// infer membership from the port name or from the bridge master alone.
++inline bool endpoint()
++{
++    std::ifstream v("/proc/net/vlan/br-lan.10");
++    std::string name, field;
++    int vid = 0, filter = 0;
++    unsigned parent = 0;
++    return (v >> name >> field >> vid) && field == "VID:" && vid == 10 &&
++           (std::ifstream("/sys/class/net/br-lan.10/iflink") >> parent) &&
++           parent && parent == if_nametoindex("br-lan") &&
++           (std::ifstream("/sys/class/net/br-lan/bridge/vlan_filtering") >> filter) && filter == 1;
++}
++
++inline bool check_port(int fd, int index, bool require_iot)
++{
++    struct Request {
++        nlmsghdr h;
++        ifinfomsg i;
++        rtattr a;
++        uint32_t mask;
++    } req{};
++    req.h.nlmsg_len = sizeof(req);
++    req.h.nlmsg_type = RTM_GETLINK;
++    req.h.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
++    req.h.nlmsg_seq = 1;
++    req.i.ifi_family = AF_BRIDGE;
++    req.a.rta_type = IFLA_EXT_MASK;
++    req.a.rta_len = RTA_LENGTH(sizeof(req.mask));
++    req.mask = RTEXT_FILTER_BRVLAN;
++    sockaddr_nl kernel{};
++    kernel.nl_family = AF_NETLINK;
++    timeval timeout{0, 50000};
++    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
++        sendto(fd, &req, sizeof(req), 0, (sockaddr *)&kernel, sizeof(kernel)) != sizeof(req))
++        return false;
++    for (;;) {
++        alignas(nlmsghdr) char buf[16384];
++        sockaddr_nl from{};
++        socklen_t size = sizeof(from);
++        int n = recvfrom(fd, buf, sizeof(buf), MSG_TRUNC, (sockaddr *)&from, &size);
++        if (n <= 0 || n > int(sizeof(buf)) || from.nl_pid) return false;
++        for (auto h = (nlmsghdr *)buf; NLMSG_OK(h,n); h = NLMSG_NEXT(h,n)) {
++            if (h->nlmsg_type != RTM_NEWLINK || (h->nlmsg_flags & NLM_F_DUMP_INTR) ||
++                h->nlmsg_len < NLMSG_LENGTH(sizeof(ifinfomsg))) return false;
++            auto i = (ifinfomsg *)NLMSG_DATA(h);
++            if (i->ifi_index != index) continue;
++            bool lan = false, iot = false, master = false;
++            int len = IFLA_PAYLOAD(h);
++            for (auto a = IFLA_RTA(i); RTA_OK(a,len); a = RTA_NEXT(a,len)) {
++                if (a->rta_type == IFLA_MASTER && RTA_PAYLOAD(a) == 4)
++                    master = *(uint32_t *)RTA_DATA(a) == if_nametoindex("br-lan");
++                if ((a->rta_type & NLA_TYPE_MASK) != IFLA_AF_SPEC) continue;
++                int rem = RTA_PAYLOAD(a);
++                for (auto b = (rtattr *)RTA_DATA(a); RTA_OK(b,rem); b = RTA_NEXT(b,rem)) {
++                    if (b->rta_type != IFLA_BRIDGE_VLAN_INFO ||
++                        RTA_PAYLOAD(b) != sizeof(bridge_vlan_info)) continue;
++                    auto v = (bridge_vlan_info *)RTA_DATA(b);
++                    const int native = BRIDGE_VLAN_INFO_PVID | BRIDGE_VLAN_INFO_UNTAGGED;
++                    if (v->vid == 10 && (v->flags & native) == native) lan = true;
++                    if (v->vid == 30 && !(v->flags & native)) iot = true;
++                }
++            }
++            return master && lan && (!require_iot || iot);
++        }
++    }
++}
++
++inline bool allowed(const std::string &port, bool active = true, bool require_iot = false)
++{
++    if (port.size() != 4 || port.compare(0,3,"lan") || port[3] < '1' || port[3] > '4' ||
++        !endpoint()) return false;
++    int state = -1;
++    if (!(std::ifstream("/sys/class/net/br-lan/brif/" + port + "/state") >> state) ||
++        (active && state != BR_STATE_FORWARDING)) return false;
++    int idx = if_nametoindex(port.c_str());
++    if (!idx) return false;
++    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
++    if (fd < 0) return false;
++    bool ok = check_port(fd, idx, require_iot);
++    close(fd);
++    return ok;
++}
++inline std::vector<std::string> ports(bool active)
++{
++    std::vector<std::string> result;
++    for (auto name : {"lan1", "lan2", "lan3", "lan4"})
++        if (allowed(name, active)) result.emplace_back(name);
++    return result;
++}
++}
+--- a/controller/src/beerocks/master/controller.cpp
++++ b/controller/src/beerocks/master/controller.cpp
+@@ -6,6 +6,7 @@
+  * See LICENSE file for more details.
+  */
+ 
++#include <bcl/network/pt_wired.h>
+ #include "controller.h"
+ #include "periodic/persistent_data_commit_operation.h"
+ #include "periodic/persistent_database_aging.h"
+@@ -614,7 +615,7 @@
+     case ieee1905_1::eMessageType::AP_AUTOCONFIGURATION_SEARCH_MESSAGE:
+         return handle_cmdu_1905_autoconfiguration_search(iface_index, src_mac, cmdu_rx);
+     case ieee1905_1::eMessageType::AP_AUTOCONFIGURATION_WSC_MESSAGE:
+-        return handle_cmdu_1905_autoconfiguration_WSC(src_mac, cmdu_rx);
++        return handle_cmdu_1905_autoconfiguration_WSC(iface_index, src_mac, cmdu_rx);
+     case ieee1905_1::eMessageType::AP_CAPABILITY_REPORT_MESSAGE:
+         return handle_cmdu_1905_ap_capability_report(src_mac, cmdu_rx);
+     case ieee1905_1::eMessageType::AP_METRICS_RESPONSE_MESSAGE:
+@@ -705,6 +706,11 @@
+     }
+ 
+     auto al_mac = tlvAlMacAddress->mac();
++    std::string endpoint;
++    beerocks::bpl::cfg_get_private_bridge_iface(endpoint);
++    const bool wired_peer = iface_index && endpoint == "br-lan.10";
++    if (wired_peer && (al_mac != src_mac || al_mac == database.get_local_bridge_mac()))
++        return false;
+     LOG(DEBUG) << "originator al_mac=" << al_mac;
+ 
+     LOG(DEBUG) << "searched_role=" << int(tlvSearchedRole->value());
+@@ -837,8 +843,20 @@
+ 
+         tlvProfile2MultiApProfileController->profile() = wfa_map::tlvProfile2MultiApProfile::
+             eMultiApProfile::MULTIAP_PROFILE_1; // Profile-1 of EasyMesh R4
++        // A Profile-1 response can cause a capable peer to omit its
++        // Profile-2 capability TLV from M1. Never upgrade legacy peers.
++        using Profile = wfa_map::tlvProfile2MultiApProfile::eMultiApProfile;
++        const auto offered = tlvProfile2MultiApProfileAgent->profile();
++        if (wired_peer && (offered == Profile::MULTIAP_PROFILE_2 ||
++                           offered == Profile::MULTIAP_PROFILE_3)) {
++            tlvProfile2MultiApProfileController->profile() = Profile::MULTIAP_PROFILE_2;
++        }
+         auto profile2_ap_capability_tlv = cmdu_tx.addClass<wfa_map::tlvProfile2ApCapability>();
+         if (profile2_ap_capability_tlv) {
++            if (tlvProfile2MultiApProfileController->profile() == Profile::MULTIAP_PROFILE_2) {
++                profile2_ap_capability_tlv->capabilities_bit_field().traffic_separation = 1;
++                profile2_ap_capability_tlv->max_total_number_of_vids() = 2;
++            }
+             profile2_ap_capability_tlv->capabilities_bit_field().byte_counter_units =
+                 wfa_map::tlvProfile2ApCapability::eByteCounterUnits::KIBIBYTES;
+         }
+@@ -1657,7 +1675,7 @@
+  * @return true on success
+  * @return false on failure
+  */
+-bool Controller::handle_cmdu_1905_autoconfiguration_WSC(const sMacAddr &src_mac,
++bool Controller::handle_cmdu_1905_autoconfiguration_WSC(uint32_t ingress, const sMacAddr &src_mac,
+                                                         ieee1905_1::CmduMessageRx &cmdu_rx)
+ {
+     const auto mid = cmdu_rx.getMessageId();
+@@ -1680,6 +1698,30 @@
+         return false;
+     }
+     auto al_mac = m1->mac_addr();
++    std::string endpoint;
++    beerocks::bpl::cfg_get_private_bridge_iface(endpoint);
++    const bool wired = endpoint == "br-lan.10";
++    const bool remote = wired && al_mac != database.get_local_bridge_mac();
++    if (wired && (src_mac != al_mac || remote != (ingress != 0))) {
++        LOG(WARNING) << "Inconsistent wired M1 source";
++        return false;
++    }
++    if (remote) {
++        auto cap = cmdu_rx.getClass<wfa_map::tlvProfile2ApCapability>();
++        auto approved = std::getenv("PT_MESH_AGENT");
++        char port[IF_NAMESIZE]{};
++        auto peer = database.m_agents.get(al_mac);
++        if (!approved || tlvf::mac_to_string(al_mac) != approved ||
++            !peer || peer->profile < wfa_map::tlvProfile2MultiApProfile::eMultiApProfile::MULTIAP_PROFILE_2 ||
++            !cap || !cap->capabilities_bit_field().traffic_separation ||
++            cap->max_total_number_of_vids() < 2 || !if_indextoname(ingress,port) ||
++            !pt_wired::allowed(port,true,true)) {
++            LOG(WARNING) << "Wired M1 withheld for " << al_mac << " TS="
++                         << (cap && cap->capabilities_bit_field().traffic_separation)
++                         << " VIDs=" << (cap ? int(cap->max_total_number_of_vids()) : 0);
++            return false;
++        }
++    }
+     auto ruid   = radio_basic_caps->radio_uid();
+     LOG(INFO) << "AP_AUTOCONFIGURATION_WSC M1 al_mac=" << al_mac << " ruid=" << ruid;
+     LOG(DEBUG) << "   device " << m1->manufacturer() << " " << m1->model_name() << " "
+@@ -1728,6 +1770,21 @@
+     tlvRuid->radio_uid() = ruid;
+ 
+     auto &bss_info_confs  = database.get_bss_info_configuration(m1->mac_addr());
++    if (remote) {
++        std::map<std::string,uint16_t> policy;
++        for (const auto &b : bss_info_confs) {
++            if (b.ssid.empty() || !b.fronthaul || b.backhaul) return false;
++            uint16_t vid = b.vap_type == eVapType::HOME ? 10 : b.vap_type == eVapType::GUEST ? 30 : 0;
++            if (!vid || (policy.count(b.ssid) && policy.at(b.ssid) != vid)) return false;
++            policy[b.ssid] = vid;
++        }
++        if (policy.empty()) return false;
++        database.clear_traffic_separation_configurations(al_mac);
++        database.clear_default_8021q_settings(al_mac);
++        for (const auto &entry : policy)
++            database.add_traffic_separation_configuration(al_mac, {entry.first, entry.second});
++        database.add_default_8021q_settings(al_mac, {10,0});
++    }
+     bool rsn_tlv_required = false;
+ 
+     // Update BSSes in the Agent
+@@ -1833,6 +1890,8 @@
+     const bool has_configured_bss = !database.get_configured_bss_info(ruid).empty();
+     const bool ts_override_reset_pending =
+         agent->traffic_separation_override_reset_state != Agent::eTsResetState::NONE;
++    if (remote && (!has_configured_bss || ts_override_reset_pending || ts_override_enabled ||
++                   database.get_traffic_separation_configuration(al_mac).empty())) return false;
+     if (ts_override_reset_pending && !database.dm_clear_device_ssid_to_vid_map(*agent)) {
+         LOG(ERROR) << "Failed clearing Traffic Separation override policy for agent "
+                    << m1->mac_addr();
+--- a/controller/src/beerocks/master/controller.h
++++ b/controller/src/beerocks/master/controller.h
+@@ -404,7 +404,7 @@
+     // 1905 messages handlers
+     bool handle_cmdu_1905_autoconfiguration_search(uint32_t iface_index, const sMacAddr &src_mac,
+                                                    ieee1905_1::CmduMessageRx &cmdu_rx);
+-    bool handle_cmdu_1905_autoconfiguration_WSC(const sMacAddr &src_mac,
++    bool handle_cmdu_1905_autoconfiguration_WSC(uint32_t ingress, const sMacAddr &src_mac,
+                                                 ieee1905_1::CmduMessageRx &cmdu_rx);
+     bool handle_cmdu_1905_ap_metric_response(const sMacAddr &src_mac,
+                                              ieee1905_1::CmduMessageRx &cmdu_rx);
+--- a/controller/src/beerocks/master/tasks/ieee1905_task.cpp
++++ b/controller/src/beerocks/master/tasks/ieee1905_task.cpp
+@@ -207,6 +207,11 @@
+         return;
+     }
+ 
++    if (local_start <= now()) {
++        local_start = time_point::max();
++        if (!start_local_al_discovery())
++            LOG(ERROR) << "Failed to start local IEEE1905 discovery";
++    }
+     std::vector<sMacAddr> topology_timeouts;
+     std::vector<sMacAddr> higher_layer_timeouts;
+     const auto current_time = now();
+@@ -326,9 +331,9 @@
+         status_pending = SingleShotCounter(1, [this]() { set_network_status("Available"); });
+         set_network_status("Incomplete");
+ 
+-        if (!start_local_al_discovery()) {
+-            LOG(ERROR) << "Failed to start local IEEE1905 discovery";
+-        }
++        // Constructed before Controller::start subscribes to the broker.
++        // Allow the co-located Agent to register its topology responder.
++        local_start = now() + std::chrono::seconds(3);
+     }
+ }
+ 
+@@ -1133,6 +1138,9 @@
+ 
+     update_al_in_dm(al_mac);
+ 
++    if (al.first_topology_query_deadline != time_point::max() &&
++        al_mac == database.get_local_bridge_mac())
++        LOG(INFO) << "Local IEEE1905 topology response received";
+     al.first_topology_query_deadline = time_point::max();
+     al.topology_response_pending.count_down();
+     al.last_topology_activity = now();
+--- a/controller/src/beerocks/master/tasks/ieee1905_task.h
++++ b/controller/src/beerocks/master/tasks/ieee1905_task.h
+@@ -312,6 +312,7 @@
+     ieee1905_1::CmduMessageTx &cmdu_tx; ///< Shared CMDU transmit buffer.
+ 
+     std::unique_ptr<IEEE1905QuerySender> query_sender; ///< IEEE1905 query sender (injected).
++    time_point local_start = time_point::max();
+     now_f now;                                         ///< Steady-clock time source (injected).
+ 
+     /** updates Network.Status to Available once initial AL info is gathered */
+--- a/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
++++ b/framework/platform/bpl/cfg/uci/bpl_cfg_wifi.cpp
+@@ -132,6 +132,8 @@
+ 
+     // Fill in wireless credentials from option values read from UCI configuration.
+     configuration.ssid = options["ssid"];
++    configuration.vap_type = options["network"] == "lan" ? eVapType::HOME :
++                             options["network"] == "iot" ? eVapType::GUEST : eVapType::OTHER;
+ 
+     configuration.authentication_type =
+         wifi_cfg_utils::authentication_from_uci(options["encryption"]);
+@@ -285,17 +287,16 @@
+             }
+         }
+ 
+-        std::string hidden;
+-        uci_get_option(package_name, section_type, section_name, "hidden", hidden);
+-        // the hidden option might not exist, in which case we treat
+-        // it as if it was 0 (i.e. we don't skip the section).
+-
+-        std::string disabled;
+-        uci_get_option(package_name, section_type, section_name, "disabled", disabled);
+-        // the disabled option might not exist, in which case we treat
+-        // it as if it was 0 (i.e. we don't skip the section).
+-
+-        if (disabled == "1") {
++        OptionsUnorderedMap ap;
++        if (!uci_get_section(package_name, section_type, section_name, ap)) continue;
++        auto disabled = [](const std::string &v) {
++            return v == "1" || v == "true" || v == "yes" || v == "on";
++        };
++        const auto &hidden = ap["hidden"];
++        OptionsUnorderedMap radio;
++        if (disabled(ap["disabled"]) || ap["device"].empty() ||
++            !uci_get_section(package_name, "wifi-device", ap["device"], radio) ||
++            disabled(radio["disabled"])) {
+             LOG(INFO) << "Skipping section for disabled BSS: " << section_name;
+             continue;
+         }
+@@ -316,7 +317,7 @@
+             continue;
+         }
+ 
+-        configuration.hidden_ssid = hidden == "1" ? WSC::eWscVendorExtHiddenSsid::ENABLED
++        configuration.hidden_ssid = disabled(hidden) ? WSC::eWscVendorExtHiddenSsid::ENABLED
+                                                    : WSC::eWscVendorExtHiddenSsid::DISABLED;
+ 
+         if (configuration.authentication_type == WSC::eWscAuth::WSC_AUTH_INVALID ||
+@@ -340,8 +341,7 @@
+         // Modern OpenWrt uses option "band". Fall back to legacy "hwmode".
+         std::string band;
+         uci_get_option(package_name, "wifi-device", device, "band", band);
+-        std::string hwmode;
+-        uci_get_option(package_name, "wifi-device", device, "hwmode", hwmode);
++        const auto &hwmode = radio["hwmode"];
+ 
+         // The mode used by upstream hostapd (11b, 11g, 11n, 11ac, 11ax) is governed by several parameters in
+         // the configuration file. However, as explained in the comment below from hostapd.conf, the
+--- a/framework/transport/ieee1905_transport/ieee1905_transport.h
++++ b/framework/transport/ieee1905_transport/ieee1905_transport.h
+@@ -147,6 +147,8 @@
+ 
+     // Bridge name that the transport monitors
+     std::string bridge_name_;
++    bool pt_wired_mode_ = false;
++    std::map<int, std::pair<sMacAddr, std::chrono::steady_clock::time_point>> pt_lldp_;
+ 
+     // IEEE 802.1Q Protocol Identifier
+     static constexpr uint16_t ieee_8021q_protocol_id = 0x8100;
+--- a/framework/transport/ieee1905_transport/ieee1905_transport_local_bus.cpp
++++ b/framework/transport/ieee1905_transport/ieee1905_transport_local_bus.cpp
+@@ -6,10 +6,12 @@
+  * See LICENSE file for more details.
+  */
+ 
++#include <bcl/network/pt_wired.h>
+ #include "ieee1905_transport.h"
+ 
+ #include <arpa/inet.h>
+ #include <chrono>
++#include <bpl/bpl_cfg.h>
+ #include <net/if.h>
+ 
+ namespace beerocks {
+@@ -108,6 +110,33 @@
+     LOG(DEBUG) << "handle_broker_interface_configuration_request_message(): "
+                << "iface_name=" << msg.metadata()->iface_name << ", add= " << msg.metadata()->add;
+ 
++    std::string configured;
++    bpl::cfg_get_private_bridge_iface(configured);
++    if (pt_wired_mode_ || configured == "br-lan.10") {
++        pt_wired_mode_ = true;
++        if (!msg.metadata()->is_bridge || std::string(msg.metadata()->iface_name) != "br-lan.10")
++            return;
++        bridge_name_ = msg.metadata()->add ? "br-lan.10" : "";
++        pending_network_interfaces_.clear();
++        if (msg.metadata()->add && pt_wired::endpoint()) {
++            // Bridge VLAN only handles unicast TX. Wired sockets preserve the
++            // ingress ifindex and receive link-local LLDP before bridge trapping.
++            auto &v = added_updated_network_interfaces[bridge_name_];
++            v.ifname = bridge_name_;
++            v.is_bridge = true;
++            for (const auto &port : pt_wired::ports(false)) {
++                auto &p = added_updated_network_interfaces[port];
++                p.ifname = port;
++                p.bridge_name = bridge_name_;
++                p.is_bridge = false;
++            }
++        }
++        for (const auto &entry : network_interfaces_)
++            if (!added_updated_network_interfaces.count(entry.first))
++                removed_network_interfaces.insert(entry);
++        update_network_interfaces(added_updated_network_interfaces, removed_network_interfaces);
++        return;
++    }
+     if (msg.metadata()->is_bridge) {
+         auto bridge_name = msg.metadata()->iface_name;
+         bridge_name_     = bridge_name;
+--- a/framework/transport/ieee1905_transport/ieee1905_transport_network.cpp
++++ b/framework/transport/ieee1905_transport/ieee1905_transport_network.cpp
+@@ -6,6 +6,7 @@
+  * See LICENSE file for more details.
+  */
+ 
++#include <bcl/network/pt_wired.h>
+ #include "ieee1905_transport.h"
+ 
+ #include <arpa/inet.h>
+@@ -206,7 +207,10 @@
+     MAPF_DBG("Raw socket on interface " << interface.ifname << " opened with FD (" << sockfd
+                                         << ").");
+ 
+-    attach_interface_socket_filter(interface);
++    if (!attach_interface_socket_filter(interface)) {
++        interface.fd = nullptr;
++        return false;
++    }
+ 
+     return true;
+ }
+@@ -296,6 +300,21 @@
+     // BPF filter structure
+     struct sock_fprog bpf = {.len = (sizeof(code) / sizeof((code)[0])), .filter = code};
+ 
++    // Reject even hardware-stripped VLAN tags on native wired ports.
++    // Prefixing leaves the relative offsets in the original filter unchanged.
++    struct sock_filter guarded[46] = {
++        {0x30, 0, 0, uint32_t(SKF_AD_OFF + SKF_AD_VLAN_TAG_PRESENT)},
++        {0x15, 0, 3, 0},
++        {0x28, 0, 0, 12},
++        {0x15, 2, 0, 0x893a},
++        {0x15, 1, 0, 0x88cc},
++        {0x06, 0, 0, 0},
++    };
++    if (pt_wired_mode_) {
++        std::copy_n(code, 40, guarded + 6);
++        bpf.len = 46;
++        bpf.filter = guarded;
++    }
+     // Attach the filter
+     MAPF_DBG("Attaching filter on iface = '" << interface.ifname << "' (" << fd << ")");
+     if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &bpf, sizeof(bpf)) == -1) {
+@@ -342,6 +361,17 @@
+ void Ieee1905Transport::handle_bridge_state_change(const std::string &bridge_name,
+                                                    const std::string &iface_name, bool iface_added)
+ {
++    std::string configured;
++    bpl::cfg_get_private_bridge_iface(configured);
++    if (pt_wired_mode_ || configured == "br-lan.10") {
++        if (pt_wired_mode_ && bridge_name == "br-lan" && !bridge_name_.empty()) {
++            if (!iface_added && network_interfaces_.count(iface_name))
++                update_network_interface(bridge_name_, iface_name, false);
++            else if (iface_added && pt_wired::allowed(iface_name, false))
++                update_network_interface(bridge_name_, iface_name, true);
++        }
++        return;
++    }
+     MAPF_INFO("Bridge state change - interface "
+               << iface_name << " " << (iface_added ? "added to" : "removed from") << " bridge "
+               << bridge_name << ".");
+@@ -369,7 +399,7 @@
+     }
+     MAPF_INFO("Closing interface " << interface.ifname
+                                    << " socket fd=" << interface.fd->getSocketFd());
+-    close(interface.fd->getSocketFd());
++    // Socket owns the descriptor and closes it on reset.
+     MAPF_INFO("FD " << interface.fd->getSocketFd() << " closed");
+     interface.fd = nullptr;
+     MAPF_INFO("Deactivating interface " << interface.ifname << " finished");
+@@ -466,6 +496,8 @@
+         len = sizeof(buf);
+     }
+ 
++    if (pt_wired_mode_ && (addr.sll_pkttype == PACKET_OUTGOING ||
++        !pt_wired::allowed(if_index2name(addr.sll_ifindex)))) return;
+     auto eh           = reinterpret_cast<struct ether_header *>(buf);
+     auto ether_type   = ntohs(eh->ether_type);
+     size_t header_len = sizeof(struct ether_header);
+@@ -493,6 +525,42 @@
+     packet.header       = {.iov_base = buf, .iov_len = header_len};
+     packet.payload      = {.iov_base = buf + header_len, .iov_len = len - header_len};
+ 
++    if (pt_wired_mode_) {
++        if (!memcmp(al_mac_addr_, packet.src.oct, ETH_ALEN)) return;
++        // IEEE 1905 bridge discovery uses MAC chassis and port IDs.
++        const auto *p = buf + header_len;
++        if (ether_type == ETH_P_LLDP) {
++            if (packet.payload.iov_len < 24 || p[0]!=2 || p[1]!=7 || p[2]!=4 ||
++                p[9]!=4 || p[10]!=7 || p[11]!=3 || p[18]!=6 || p[19]!=2) return;
++            size_t off = 22;
++            while (off + 2 <= packet.payload.iov_len && (p[off] >> 1))
++                off += 2 + ((p[off] & 1) << 8) + p[off+1];
++            if (off + 2 > packet.payload.iov_len || p[off] || p[off+1]) return;
++            unsigned ttl = unsigned(p[20])*256 + p[21];
++            if (!ttl) pt_lldp_.erase(addr.sll_ifindex);
++            else pt_lldp_[addr.sll_ifindex] = {tlvf::mac_from_array(p+3),
++                std::chrono::steady_clock::now() + std::chrono::seconds(ttl)};
++            LOG(INFO) << "Wired LLDP on " << if_index2name(addr.sll_ifindex) << " ttl=" << ttl;
++            return;
++        }
++        if (ether_type != ETH_P_1905_1 || packet.payload.iov_len < 11) return;
++        unsigned type = unsigned(p[2])*256 + p[3];
++        auto approved = std::getenv("PT_MESH_AGENT");
++        bool known = approved && tlvf::mac_to_string(packet.src) == approved;
++        // Unapproved nodes may announce topology and request onboarding.
++        // Never let another registrar reconfigure the local Agent.
++        if (type == 8 || type == 10 || (!known && type != 0 && type != 7 && type != 9)) return;
++        // The wired gateway never accepts a remote registrar. WSC to
++        // the controller is unicast, never a relayed multicast.
++        if (type == 9 && memcmp(packet.dst.oct, al_mac_addr_, ETH_ALEN)) return;
++        if (!type && packet.payload.iov_len >= 17 && p[8]==1 && !p[9] && p[10]==6) {
++            auto it = pt_lldp_.find(addr.sll_ifindex);
++            bool direct = it != pt_lldp_.end() && it->second.second > std::chrono::steady_clock::now()
++                          && it->second.first == tlvf::mac_from_array(p+11);
++            LOG(INFO) << "Wired discovery on " << if_index2name(addr.sll_ifindex)
++                      << " LLDP match=" << direct;
++        }
++    }
+     counters_[CounterId::INCOMMING_NETWORK_PACKETS]++;
+     handle_packet(packet);
+ }
+@@ -553,6 +621,9 @@
+         return false;
+     }
+ 
++    if (pt_wired_mode_ && !(ifname == "br-lan.10" ? pt_wired::endpoint()
++                                                         : pt_wired::allowed(ifname)))
++        return false;
+     counters_[CounterId::OUTGOING_NETWORK_PACKETS]++;
+ 
+     // Traffic separation is handled by the selected egress interface, so raw
+@@ -567,6 +638,19 @@
+ 
+     int fd             = network_interfaces_[ifname].fd->getSocketFd();
+     struct iovec iov[] = {packet.header, packet.payload};
++    if (pt_wired_mode_ && ifname != "br-lan.10" && packet.ether_type == ETH_P_1905_1 &&
++        packet.src_if_type == CmduTxMessage::IF_TYPE_LOCAL_BUS &&
++        packet.payload.iov_len >= 8 &&
++        static_cast<Ieee1905CmduHeader *>(packet.payload.iov_base)->messageType == 0) {
++        uint8_t frame[60] = {1,0x80,0xc2,0,0,14, 0,0,0,0,0,0, 0x88,0xcc,
++                             2,7,4, 0,0,0,0,0,0, 4,7,3, 0,0,0,0,0,0, 6,2,0,180,0,0};
++        auto mac = network_interfaces_[ifname].addr;
++        std::copy_n(mac,6,frame+6);
++        std::copy_n(al_mac_addr_,6,frame+17);
++        std::copy_n(mac,6,frame+26);
++        if (write(fd, frame, sizeof(frame)) != sizeof(frame)) LOG(WARNING) << "LLDP TX failed";
++        LOG(INFO) << "Wired topology discovery TX on " << ifname;
++    }
+     int n              = writev(fd, iov, sizeof(iov) / sizeof(struct iovec));
+ 
+     packet.header = {.iov_base = nullptr, .iov_len = size};
